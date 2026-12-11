@@ -1,4 +1,4 @@
-# Field Notes: Self-Hosted Proxy Behind the Great Firewall (Nov 2026)
+# Field Notes: Self-Hosted Proxy Behind the Great Firewall (Nov 2026 – Dec 2026)
 
 > A real troubleshooting log: from "I thought the server was broken" to "Hysteria2 saturating the link" — the dead ends, the diagnostic methods, and the final answer.
 
@@ -18,6 +18,8 @@
 1. **ICMP passes while TCP drops means a single IP is being targeted**, not the whole subnet.
 2. **A free Cloudflare Tunnel is throttled to 0.1–0.5 MB/s** as a proxy — QUIC and HTTP/2 both fail to fix it.
 3. **UDP 443 is blocked, UDP 8443 is not.** Moving Hysteria2 to 8443 turned "cannot connect" into "line saturated".
+
+> **Addendum (2026-12-11)**: peak-hour ISP QoS can black out Hy2 entirely — the server stays healthy and TCP fallbacks still work. See section 8.
 
 ---
 
@@ -179,7 +181,50 @@ WARN TCP error ... reqAddr: "[2001:4860:...]:443"
 | Commercial airport (US West) | 1.8 s | 2.0 MB/s |
 | Cloudflare Tunnel | 2.2 s | 0.2 MB/s |
 
-## 8. Closing
+## 8. Addendum: evening-peak UDP blackout (2026-12-11)
+
+> The note on Nov 24 concluded "Hysteria2 saturating at 2.3 MB/s." Three weeks later, same node, same config, a Friday around 21:00 Beijing time produced the exact opposite symptoms. This section records the other side: **the server was fine; the path was not.**
+
+### Symptoms (at the same moment)
+
+- Client latency checks: 5/5 timeout; 1 MB and 10 MB downloads both **0 bytes**
+- Occasional sessions connect, then the data stream dies after 4–8 s
+- **TCP 8443 on the same IP works**; ping passes, RTT 220–320 ms, 25–66% loss
+- Cloudflare Tunnel fallback works: 2–4 s latency, 40–80 KB/s
+- A commercial airport node was down to ~72 KB/s as well — not unique to the self-hosted node
+
+### Evidence: client vs server
+
+| Check | Result | Meaning |
+|---|---|---|
+| Server process | `hysteria.service` active, up 17 days | server healthy |
+| UDP listener | `ss -ulnp` shows 8443 listening | config intact |
+| Server log | repeated `client connected` → `accepting stream failed: timeout: no recent network activity` / `H3 error (0x0)` after 4–8 s | packets arrive, stream starves |
+| TCP port on same IP | connects | IP not blocked |
+| TCP egress | CF tunnel 40–80 KB/s; airport ~72 KB/s | whole cross-border path congested |
+
+**Reading it**:
+- **Handshake timeout on the client** = UDP not passing at all;
+- **Auth succeeds, stream dies quickly on the server** = return packets dropped — classic peak-hour QoS.
+
+### Root cause
+
+ISPs apply QoS to **long-lived UDP flows** across the border: small packets and short sessions pass, sustained bulk traffic is deprioritized or silently dropped. TCP (including TLS/WS/tunnels) keeps normal priority, which is why the CF tunnel on the same host still works (SSH gets slow and flaky but stays alive). The official docs mention the phenomenon too: Chinese ISPs may block or throttle persistent UDP connections, often per-port; port hopping is the suggested mitigation ([Port Hopping](https://v2.hysteria.network/docs/advanced/Port-Hopping/)).
+
+### What we did that night
+
+1. **Did not restart or reinstall the server** — the logs proved it was healthy;
+2. Switched the client to a TCP-based fallback (Cloudflare Tunnel / VLESS+Reality) to stay usable;
+3. Waited for the post-23:00 / next-morning recovery, then switched back to Hy2;
+4. Longer term: port hopping (`hopInterval`), running both protocols and switching by network, reconnecting to rotate the source port away from a flagged 5-tuple.
+
+### New trick: getting into the server when SSH is lossy
+
+SSH suffered the same packet loss and often could not even deliver its banner. The workaround was to **ride an already-working local proxy**: Clash's mixed port speaks SOCKS5, so the SSH connection can be wrapped in a SOCKS5 tunnel (paramiko `sock=`, or `ProxyCommand` with `nc -X 5`), reaching the VPS through the CF tunnel — slow, but commands run reliably.
+
+**One-liner**: when you see `no recent network activity` at peak hours, first tell apart "handshake never passes" from "handshake passes, stream dies." The latter is almost always path QoS — restarting the server is wasted effort; wait it out or move to TCP.
+
+## 9. Closing
 
 None of this would run without the open-source community: **Hysteria** (transport), **mihomo/Clash.Meta** (client), **cloudflared** (tunnel), **Xray** (node). We are only users — writing down the dead ends is our way of paying it forward.
 
@@ -187,7 +232,7 @@ None of this would run without the open-source community: **Hysteria** (transpor
 
 ---
 
-**Compiled by Yuge (宇歌)** · field testing by **Zhang Yangfei** · 2026-11-24
+**Compiled by Yuge (宇歌)** · field testing by **Zhang Yangfei** · 2026-11-24 (addendum 2026-12-11)
 
 > May every blocked road have someone who writes down the detour.
 
